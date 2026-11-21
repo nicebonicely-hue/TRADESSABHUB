@@ -13,8 +13,20 @@ if _G.SAB then
     end)
 end
 
+if _G.SAB_InputConn then
+    pcall(function()
+        _G.SAB_InputConn:Disconnect()
+    end)
+    _G.SAB_InputConn = nil
+end
+
 local Players = game:GetService("Players")
+local UserInputService = game:GetService("UserInputService")
+local HttpService = game:GetService("HttpService")
 local lp = Players.LocalPlayer
+
+local CONFIG_FILE = "SAB_Hub_Keybinds.json"
+local memoryKeybinds = {}
 
 local CFG = {
     delay = 0.05,          
@@ -22,12 +34,21 @@ local CFG = {
     verifyTimeout = 0.35,  
     promptCooldown = 0.45, 
 
-    teleport = true,
+    teleport = false,
     autoBuy = false,
     freeze = false,
     lockHP = true,
     antiRagdoll = false,   
     fastPrompts = false,   
+
+    bindMode = false,
+    keybinds = {
+        autoBuy = nil,
+        freeze = nil,
+        antiRagdoll = nil,
+        fastPrompts = nil,
+        toggleGui = nil,
+    },
 
     selected = {},
 }
@@ -42,11 +63,13 @@ local freezeState = nil
 local scheduleScan
 
 local st
-local btnBuy, btnFreeze, btnTp, btnAntiRagdoll, btnFastPrompts
+local btnBuy, btnFreeze, btnSaveCfg, btnAntiRagdoll, btnFastPrompts, btnBindMode, btnBindGui
 
 local scannerAlive = true
 local scanQueued = false
 local isBuying = false
+local waitingBindAction = nil
+local immortalConnections = {}
 
 local stats = {
     attempts = 0,
@@ -308,6 +331,67 @@ local function toast(message)
 end
 
 -- =========================================
+-- INMORTALIDAD / ANTI-REINICIO
+-- =========================================
+
+local function clearImmortalConnections()
+    for _, conn in ipairs(immortalConnections) do
+        pcall(function()
+            conn:Disconnect()
+        end)
+    end
+    table.clear(immortalConnections)
+end
+
+local function makeImmortal(char)
+    if not scannerAlive or not char then
+        return
+    end
+    clearImmortalConnections()
+
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if hum then
+        pcall(function()
+            hum.BreakJointsOnDeath = false
+            hum:SetStateEnabled(Enum.HumanoidStateType.Dead, false)
+            hum.MaxHealth = math.huge
+            hum.Health = math.huge
+        end)
+
+        table.insert(immortalConnections, hum.HealthChanged:Connect(function(hp)
+            if not scannerAlive then return end
+            if hp < math.huge then
+                pcall(function()
+                    hum.MaxHealth = math.huge
+                    hum.Health = math.huge
+                end)
+            end
+        end))
+
+        table.insert(immortalConnections, hum.Died:Connect(function()
+            if not scannerAlive then return end
+            pcall(function()
+                hum:SetStateEnabled(Enum.HumanoidStateType.Dead, false)
+                hum.MaxHealth = math.huge
+                hum.Health = math.huge
+                hum:ChangeState(Enum.HumanoidStateType.Running)
+            end)
+        end))
+    end
+
+    table.insert(immortalConnections, char.ChildAdded:Connect(function(child)
+        if not scannerAlive then return end
+        if child:IsA("Humanoid") then
+            task.defer(function()
+                if scannerAlive and char.Parent then
+                    makeImmortal(char)
+                end
+            end)
+        end
+    end))
+end
+
+-- =========================================
 -- FREEZE
 -- =========================================
 
@@ -389,13 +473,21 @@ local function clearFreeze()
     freezeState = nil
 end
 
-lp.CharacterAdded:Connect(function()
+lp.CharacterAdded:Connect(function(char)
     freezeState = nil
+    makeImmortal(char)
     task.wait(1)
+    if scannerAlive and char and char.Parent then
+        makeImmortal(char)
+    end
     if CFG.freeze then
         applyFreeze()
     end
 end)
+
+if lp.Character then
+    makeImmortal(lp.Character)
+end
 
 -- =========================================
 -- SISTEMA DE CONFIRMACION Y AUTOBUY
@@ -500,28 +592,10 @@ local function tryBuy(entry)
     local initialItems = getBackpackCount()
     local originalHold = prompt.HoldDuration
 
-    local savedCFrame = nil
-    local teleported = false
-
     promptCooldowns[prompt] = now
     stats.attempts = stats.attempts + 1
 
-    if CFG.teleport and not CFG.freeze then
-        local targetPosition = getPromptPosition(prompt)
-        if not targetPosition then
-            return false
-        end
-
-        savedCFrame = hrp.CFrame
-        hrp.CFrame = CFrame.new(targetPosition + Vector3.new(0, 3, 0))
-        teleported = true
-        task.wait(0.08)
-    end
-
     if not prompt or not prompt.Parent or not prompt.Enabled then
-        if teleported and hrp and hrp.Parent and savedCFrame then
-            hrp.CFrame = savedCFrame
-        end
         return false
     end
 
@@ -550,10 +624,6 @@ local function tryBuy(entry)
         end)
     end
 
-    if teleported and hrp and hrp.Parent and savedCFrame then
-        hrp.CFrame = savedCFrame
-    end
-
     if confirmed then
         stats.confirmed = stats.confirmed + 1
         toast(string.format("Confirmado: %s (%s)", entry.name, reason))
@@ -564,6 +634,80 @@ local function tryBuy(entry)
         return false
     end
 end
+
+-- =========================================
+-- GUARDAR / CARGAR CONFIGURACION Y KEYBINDS
+-- =========================================
+
+local function saveConfig()
+    local payload = {
+        keybinds = CFG.keybinds,
+        selected = CFG.selected,
+        lockHP = CFG.lockHP,
+    }
+    memoryKeybinds = HttpService:JSONDecode(HttpService:JSONEncode(payload))
+
+    local savedDisk = false
+    if type(writefile) == "function" then
+        local ok = pcall(function()
+            writefile(CONFIG_FILE, HttpService:JSONEncode(payload))
+        end)
+        savedDisk = ok
+    end
+
+    if savedDisk then
+        toast("Configuracion guardada en archivo")
+    else
+        toast("Configuracion guardada en sesion")
+    end
+end
+
+local function loadConfig()
+    local rawData = nil
+    if type(isfile) == "function" and type(readfile) == "function" then
+        local okExists, exists = pcall(isfile, CONFIG_FILE)
+        if okExists and exists then
+            local okRead, content = pcall(readfile, CONFIG_FILE)
+            if okRead and type(content) == "string" and #content > 0 then
+                rawData = content
+            end
+        end
+    end
+
+    local decoded = nil
+    if rawData then
+        local okDec, res = pcall(function()
+            return HttpService:JSONDecode(rawData)
+        end)
+        if okDec and type(res) == "table" then
+            decoded = res
+        end
+    elseif type(memoryKeybinds) == "table" and type(memoryKeybinds.keybinds) == "table" then
+        decoded = memoryKeybinds
+    end
+
+    if type(decoded) == "table" then
+        if type(decoded.keybinds) == "table" then
+            for k, v in pairs(decoded.keybinds) do
+                if type(v) == "string" and v ~= "" then
+                    CFG.keybinds[k] = v
+                end
+            end
+        end
+        if type(decoded.selected) == "table" then
+            for k, v in pairs(decoded.selected) do
+                if v == true then
+                    CFG.selected[k] = true
+                end
+            end
+        end
+        if type(decoded.lockHP) == "boolean" then
+            CFG.lockHP = decoded.lockHP
+        end
+    end
+end
+
+loadConfig()
 
 -- =========================================
 -- GUI
@@ -587,7 +731,7 @@ gui.Parent = parent
 _G.SAB = gui
 
 local main = Instance.new("Frame")
-main.Size = UDim2.new(0, 270, 0, 470)
+main.Size = UDim2.new(0, 270, 0, 538)
 main.Position = UDim2.new(0, 20, 0, 80)
 main.BackgroundColor3 = Color3.fromRGB(18, 18, 22)
 main.BorderSizePixel = 0
@@ -644,7 +788,7 @@ end
 
 local search = Instance.new("TextBox")
 search.Size = UDim2.new(1, -20, 0, 26)
-search.Position = UDim2.new(0, 10, 0, 224)
+search.Position = UDim2.new(0, 10, 0, 292)
 search.BackgroundColor3 = Color3.fromRGB(28, 28, 34)
 search.BorderSizePixel = 0
 search.PlaceholderText = "buscar brainrot..."
@@ -658,8 +802,8 @@ search.Parent = main
 Instance.new("UICorner", search).CornerRadius = UDim.new(0, 6)
 
 local scroll = Instance.new("ScrollingFrame")
-scroll.Size = UDim2.new(1, -20, 1, -260)
-scroll.Position = UDim2.new(0, 10, 0, 254)
+scroll.Size = UDim2.new(1, -20, 1, -328)
+scroll.Position = UDim2.new(0, 10, 0, 322)
 scroll.BackgroundTransparency = 1
 scroll.BorderSizePixel = 0
 scroll.ScrollBarThickness = 4
@@ -758,7 +902,7 @@ local function refreshList()
 
             button.Size = UDim2.new(1, 0, 0, 26)
             button.BackgroundColor3 = selected
-                and Color3.fromRGB(35, 110, 70)
+                and Color3.fromRGB(35, 130, 70)
                 or Color3.fromRGB(32, 32, 40)
             button.BorderSizePixel = 0
             -- Formato unificado exacto solicitado: nombre -conteo (ej: nobini pizzanini -4)
@@ -802,30 +946,30 @@ end
 search:GetPropertyChangedSignal("Text"):Connect(refreshList)
 
 -- =========================================
--- BOTONES Y ESTADOS
+-- ACCIONES DE BOTONES, KEYBINDS Y TOGGLE GUI
 -- =========================================
 
-local function updateButtons()
-    local function update(button, label, enabled, color)
-        if not button then return end
-        button.Text = label .. ": " .. (enabled and "ON" or "OFF")
-        button.BackgroundColor3 = enabled and color or Color3.fromRGB(60, 60, 70)
-    end
+local GREEN_ACTIVE = Color3.fromRGB(35, 130, 70)
+local OFF_COLOR = Color3.fromRGB(60, 60, 70)
 
-    update(btnBuy, "AutoBuy", CFG.autoBuy, Color3.fromRGB(35, 130, 70))
-    update(btnFreeze, "Freeze", CFG.freeze, Color3.fromRGB(35, 110, 150))
-    update(btnTp, "Teletransporte", CFG.teleport, Color3.fromRGB(100, 90, 160))
-    update(btnAntiRagdoll, "Anti-Ragdoll", CFG.antiRagdoll, Color3.fromRGB(150, 90, 35))
-    update(btnFastPrompts, "Fast Prompts", CFG.fastPrompts, Color3.fromRGB(110, 50, 160))
+local function formatKeySuffix(actionKey)
+    local k = CFG.keybinds[actionKey]
+    if waitingBindAction == actionKey then
+        return " [Presiona tecla...]"
+    end
+    if k and k ~= "" then
+        return " [" .. k .. "]"
+    end
+    return ""
 end
 
-btnBuy = mkButton("AutoBuy: OFF", 54, Color3.fromRGB(60, 60, 70), function()
+local function toggleAutoBuy()
     CFG.autoBuy = not CFG.autoBuy
     updateButtons()
     toast(CFG.autoBuy and "AutoBuy activado" or "AutoBuy desactivado")
-end)
+end
 
-btnFreeze = mkButton("Freeze: OFF", 88, Color3.fromRGB(60, 60, 70), function()
+local function toggleFreeze()
     CFG.freeze = not CFG.freeze
     if CFG.freeze then
         applyFreeze()
@@ -835,24 +979,167 @@ btnFreeze = mkButton("Freeze: OFF", 88, Color3.fromRGB(60, 60, 70), function()
         toast("Freeze desactivado")
     end
     updateButtons()
-end)
+end
 
-btnTp = mkButton("Teletransporte: ON", 122, Color3.fromRGB(60, 60, 70), function()
-    CFG.teleport = not CFG.teleport
-    updateButtons()
-    toast(CFG.teleport and "Teletransporte activado" or "Teletransporte desactivado")
-end)
-
-btnAntiRagdoll = mkButton("Anti-Ragdoll: OFF", 156, Color3.fromRGB(60, 60, 70), function()
+local function toggleAntiRagdoll()
     CFG.antiRagdoll = not CFG.antiRagdoll
     updateButtons()
     toast(CFG.antiRagdoll and "Anti-Ragdoll activado" or "Anti-Ragdoll desactivado")
-end)
+end
 
-btnFastPrompts = mkButton("Fast Prompts: OFF", 190, Color3.fromRGB(60, 60, 70), function()
+local function toggleFastPrompts()
     CFG.fastPrompts = not CFG.fastPrompts
     updateButtons()
     toast(CFG.fastPrompts and "Fast Prompts activado (0.1s)" or "Fast Prompts desactivado")
+end
+
+local function toggleGuiVisibility()
+    main.Visible = not main.Visible
+    updateButtons()
+    toast(main.Visible and "GUI visible" or "GUI oculto")
+end
+
+local function handleActionClick(actionKey, normalFn)
+    if CFG.bindMode then
+        if waitingBindAction == actionKey then
+            waitingBindAction = nil
+            updateButtons()
+            toast("Vinculacion cancelada")
+        else
+            waitingBindAction = actionKey
+            updateButtons()
+            toast("Presiona una tecla para vincular (" .. actionKey .. ")")
+        end
+        return
+    end
+    if type(normalFn) == "function" then
+        normalFn()
+    end
+end
+
+function updateButtons()
+    local function updateToggle(button, label, enabled, actionKey)
+        if not button then return end
+        local isWaiting = (waitingBindAction == actionKey)
+        button.Text = label .. ": " .. (enabled and "ON" or "OFF") .. formatKeySuffix(actionKey)
+        if isWaiting then
+            button.BackgroundColor3 = Color3.fromRGB(50, 155, 90)
+        else
+            button.BackgroundColor3 = enabled and GREEN_ACTIVE or OFF_COLOR
+        end
+    end
+
+    updateToggle(btnBuy, "AutoBuy", CFG.autoBuy, "autoBuy")
+    updateToggle(btnFreeze, "Freeze", CFG.freeze, "freeze")
+    updateToggle(btnAntiRagdoll, "Anti-Ragdoll", CFG.antiRagdoll, "antiRagdoll")
+    updateToggle(btnFastPrompts, "Fast Prompts", CFG.fastPrompts, "fastPrompts")
+
+    if btnBindMode then
+        btnBindMode.Text = "Vincular Teclas: " .. (CFG.bindMode and "ON" or "OFF")
+        btnBindMode.BackgroundColor3 = CFG.bindMode and GREEN_ACTIVE or OFF_COLOR
+    end
+
+    if btnBindGui then
+        local isWaitingGui = (waitingBindAction == "toggleGui")
+        btnBindGui.Text = "Tecla GUI" .. formatKeySuffix("toggleGui")
+        btnBindGui.BackgroundColor3 = isWaitingGui and Color3.fromRGB(50, 155, 90) or OFF_COLOR
+    end
+
+    if btnSaveCfg then
+        btnSaveCfg.Text = "Guardar Configuracion"
+        btnSaveCfg.BackgroundColor3 = OFF_COLOR
+    end
+end
+
+btnBuy = mkButton("AutoBuy: OFF", 54, OFF_COLOR, function()
+    handleActionClick("autoBuy", toggleAutoBuy)
+end)
+
+btnFreeze = mkButton("Freeze: OFF", 88, OFF_COLOR, function()
+    handleActionClick("freeze", toggleFreeze)
+end)
+
+btnAntiRagdoll = mkButton("Anti-Ragdoll: OFF", 122, OFF_COLOR, function()
+    handleActionClick("antiRagdoll", toggleAntiRagdoll)
+end)
+
+btnFastPrompts = mkButton("Fast Prompts: OFF", 156, OFF_COLOR, function()
+    handleActionClick("fastPrompts", toggleFastPrompts)
+end)
+
+btnBindMode = mkButton("Vincular Teclas: OFF", 190, OFF_COLOR, function()
+    CFG.bindMode = not CFG.bindMode
+    if not CFG.bindMode then
+        waitingBindAction = nil
+    end
+    updateButtons()
+    toast(CFG.bindMode and "Modo vincular teclas activado" or "Modo pulsar normal activado")
+end)
+
+btnBindGui = mkButton("Tecla GUI", 224, OFF_COLOR, function()
+    handleActionClick("toggleGui", toggleGuiVisibility)
+end)
+
+btnSaveCfg = mkButton("Guardar Configuracion", 258, OFF_COLOR, function()
+    saveConfig()
+    btnSaveCfg.BackgroundColor3 = GREEN_ACTIVE
+    task.delay(0.35, function()
+        if btnSaveCfg and btnSaveCfg.Parent then
+            btnSaveCfg.BackgroundColor3 = OFF_COLOR
+        end
+    end)
+end)
+
+_G.SAB_InputConn = UserInputService.InputBegan:Connect(function(input, gameProcessed)
+    if not scannerAlive or not gui or not gui.Parent then
+        return
+    end
+    if input.UserInputType ~= Enum.UserInputType.Keyboard then
+        return
+    end
+
+    local keyName = input.KeyCode.Name
+    if not keyName or keyName == "Unknown" then
+        return
+    end
+
+    if waitingBindAction then
+        if input.KeyCode == Enum.KeyCode.Escape then
+            CFG.keybinds[waitingBindAction] = nil
+            toast("Tecla removida")
+            waitingBindAction = nil
+            updateButtons()
+            return
+        end
+
+        for actionKey, boundKey in pairs(CFG.keybinds) do
+            if actionKey ~= waitingBindAction and boundKey == keyName then
+                CFG.keybinds[actionKey] = nil
+            end
+        end
+
+        CFG.keybinds[waitingBindAction] = keyName
+        toast("Vinculado [" .. keyName .. "] a " .. waitingBindAction)
+        waitingBindAction = nil
+        updateButtons()
+        return
+    end
+
+    if gameProcessed then
+        return
+    end
+
+    if CFG.keybinds.toggleGui == keyName then
+        toggleGuiVisibility()
+    elseif CFG.keybinds.autoBuy == keyName then
+        toggleAutoBuy()
+    elseif CFG.keybinds.freeze == keyName then
+        toggleFreeze()
+    elseif CFG.keybinds.antiRagdoll == keyName then
+        toggleAntiRagdoll()
+    elseif CFG.keybinds.fastPrompts == keyName then
+        toggleFastPrompts()
+    end
 end)
 
 -- =========================================
@@ -973,6 +1260,15 @@ local function cleanupScanner()
 
     scannerAlive = false
     CFG.autoBuy = false
+    waitingBindAction = nil
+    clearImmortalConnections()
+
+    if _G.SAB_InputConn then
+        pcall(function()
+            _G.SAB_InputConn:Disconnect()
+        end)
+        _G.SAB_InputConn = nil
+    end
 
     for _, connection in ipairs(scanConnections) do
         connection:Disconnect()
@@ -1053,6 +1349,15 @@ task.spawn(function()
         task.wait(0.15)
         if CFG.freeze then
             pcall(applyFreeze)
+        end
+        if CFG.lockHP and lp.Character then
+            pcall(function()
+                local hum = lp.Character:FindFirstChildOfClass("Humanoid")
+                if hum and hum.Health < math.huge then
+                    hum.MaxHealth = math.huge
+                    hum.Health = math.huge
+                end
+            end)
         end
     end
 end)
