@@ -23,16 +23,17 @@ end
 local Players = game:GetService("Players")
 local UserInputService = game:GetService("UserInputService")
 local HttpService = game:GetService("HttpService")
+local RunService = game:GetService("RunService")
 local lp = Players.LocalPlayer
 
 local CONFIG_FILE = "SAB_Hub_Keybinds.json"
 local memoryKeybinds = {}
 
 local CFG = {
-    delay = 0.05,          
+    delay = 0,          
     scanDelay = 1.2,
     verifyTimeout = 0.35,  
-    promptCooldown = 0.45, 
+    promptCooldown = 0, 
 
     teleport = false,
     autoBuy = false,
@@ -331,6 +332,31 @@ local function toast(message)
 end
 
 -- =========================================
+-- FAST PROMPTS INSTANTANEO (0 DELAY)
+-- =========================================
+
+local function applyFastPromptSingle(prompt)
+    if not prompt or not prompt.Parent then
+        return
+    end
+    pcall(function()
+        if prompt.HoldDuration ~= 0 then
+            prompt.HoldDuration = 0
+        end
+    end)
+end
+
+local function applyFastPromptsAll()
+    pcall(function()
+        for _, obj in ipairs(workspace:GetDescendants()) do
+            if obj:IsA("ProximityPrompt") then
+                obj.HoldDuration = 0
+            end
+        end
+    end)
+end
+
+-- =========================================
 -- INMORTALIDAD / ANTI-REINICIO
 -- =========================================
 
@@ -490,7 +516,7 @@ if lp.Character then
 end
 
 -- =========================================
--- SISTEMA DE CONFIRMACION Y AUTOBUY
+-- SISTEMA DE CONFIRMACION Y AUTOBUY (0 DELAY)
 -- =========================================
 
 local function getCurrencySnapshot()
@@ -550,7 +576,7 @@ local function verifyPurchase(prompt, initialParent, initialCurrency, initialIte
             return true, "Item en inventario"
         end
 
-        task.wait(0.03)
+        RunService.Heartbeat:Wait()
     end
 
     return false, "Sin respuesta del servidor"
@@ -564,7 +590,6 @@ local function triggerPrompt(prompt)
 
     local ok = pcall(function()
         prompt:InputHoldBegin()
-        task.wait(0.03)
         prompt:InputHoldEnd()
     end)
     return ok
@@ -577,7 +602,7 @@ local function tryBuy(entry)
     end
 
     local now = os.clock()
-    if promptCooldowns[prompt] and (now - promptCooldowns[prompt]) < CFG.promptCooldown then
+    if CFG.promptCooldown > 0 and promptCooldowns[prompt] and (now - promptCooldowns[prompt]) < CFG.promptCooldown then
         return false
     end
 
@@ -607,32 +632,34 @@ local function tryBuy(entry)
 
     local firedOk = triggerPrompt(prompt)
 
-    local confirmed, reason = false, "Error al disparar prompt"
-    if firedOk then
-        confirmed, reason = verifyPurchase(
-            prompt,
-            initialParent,
-            initialCurrency,
-            initialItems,
-            CFG.verifyTimeout
-        )
-    end
+    task.spawn(function()
+        local confirmed, reason = false, "Error al disparar prompt"
+        if firedOk then
+            confirmed, reason = verifyPurchase(
+                prompt,
+                initialParent,
+                initialCurrency,
+                initialItems,
+                CFG.verifyTimeout
+            )
+        end
 
-    if prompt and prompt.Parent then
-        pcall(function()
-            prompt.HoldDuration = originalHold
-        end)
-    end
+        if prompt and prompt.Parent and not CFG.fastPrompts then
+            pcall(function()
+                prompt.HoldDuration = originalHold
+            end)
+        end
 
-    if confirmed then
-        stats.confirmed = stats.confirmed + 1
-        toast(string.format("Confirmado: %s (%s)", entry.name, reason))
-        scheduleScan()
-        return true
-    else
-        toast(string.format("No confirmado: %s", entry.name))
-        return false
-    end
+        if confirmed then
+            stats.confirmed = stats.confirmed + 1
+            toast(string.format("Confirmado: %s (%s)", entry.name, reason))
+            scheduleScan()
+        else
+            toast(string.format("No confirmado: %s", entry.name))
+        end
+    end)
+
+    return firedOk
 end
 
 -- =========================================
@@ -966,7 +993,7 @@ end
 local function toggleAutoBuy()
     CFG.autoBuy = not CFG.autoBuy
     updateButtons()
-    toast(CFG.autoBuy and "AutoBuy activado" or "AutoBuy desactivado")
+    toast(CFG.autoBuy and "AutoBuy activado (0 delay)" or "AutoBuy desactivado")
 end
 
 local function toggleFreeze()
@@ -989,8 +1016,11 @@ end
 
 local function toggleFastPrompts()
     CFG.fastPrompts = not CFG.fastPrompts
+    if CFG.fastPrompts then
+        applyFastPromptsAll()
+    end
     updateButtons()
-    toast(CFG.fastPrompts and "Fast Prompts activado (0.1s)" or "Fast Prompts desactivado")
+    toast(CFG.fastPrompts and "Fast Prompts activado (0s instantaneo)" or "Fast Prompts desactivado")
 end
 
 local function toggleGuiVisibility()
@@ -1148,6 +1178,10 @@ end)
 
 local function updatePromptWatchers(activePrompts)
     for prompt in pairs(activePrompts) do
+        if CFG.fastPrompts then
+            applyFastPromptSingle(prompt)
+        end
+
         if not promptWatchers[prompt] then
             local connections = {}
 
@@ -1161,6 +1195,12 @@ local function updatePromptWatchers(activePrompts)
 
             table.insert(connections, prompt:GetPropertyChangedSignal("Enabled"):Connect(function()
                 if scannerAlive then scheduleScan() end
+            end))
+
+            table.insert(connections, prompt:GetPropertyChangedSignal("HoldDuration"):Connect(function()
+                if scannerAlive and CFG.fastPrompts and prompt.HoldDuration ~= 0 then
+                    prompt.HoldDuration = 0
+                end
             end))
 
             promptWatchers[prompt] = connections
@@ -1229,6 +1269,9 @@ end
 
 table.insert(scanConnections, workspace.DescendantAdded:Connect(function(instance)
     if instance:IsA("ProximityPrompt") then
+        if CFG.fastPrompts then
+            applyFastPromptSingle(instance)
+        end
         scheduleScan()
     end
 end))
@@ -1314,7 +1357,11 @@ end)
 
 task.spawn(function()
     while scannerAlive and gui.Parent do
-        task.wait(CFG.delay)
+        if CFG.delay > 0 then
+            task.wait(CFG.delay)
+        else
+            RunService.Heartbeat:Wait()
+        end
 
         if CFG.autoBuy and not isBuying then
             isBuying = true
@@ -1329,11 +1376,13 @@ task.spawn(function()
                 if CFG.selected[entry.key] == true then
                     local prompt = entry.prompt
                     local now = os.clock()
-                    local ready = not promptCooldowns[prompt] or (now - promptCooldowns[prompt] >= CFG.promptCooldown)
+                    local ready = (CFG.promptCooldown <= 0) or not promptCooldowns[prompt] or (now - promptCooldowns[prompt] >= CFG.promptCooldown)
 
                     if prompt and prompt.Parent and prompt.Enabled and ready then
                         tryBuy(entry)
-                        task.wait(CFG.delay)
+                        if CFG.delay > 0 then
+                            task.wait(CFG.delay)
+                        end
                     end
                 end
             end
@@ -1414,15 +1463,9 @@ end)
 
 task.spawn(function()
     while scannerAlive and gui.Parent do
-        task.wait(0.1)
+        RunService.Heartbeat:Wait()
         if CFG.fastPrompts then
-            pcall(function()
-                for _, prompt in pairs(workspace:GetDescendants()) do
-                    if prompt:IsA("ProximityPrompt") then
-                        prompt.HoldDuration = 0
-                    end
-                end
-            end)
+            applyFastPromptsAll()
         end
     end
 end)
