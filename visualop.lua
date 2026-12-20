@@ -936,6 +936,14 @@ do
 		return nil
 	end
 
+	-- Lee "a/b" de cualquier texto del contador (con etiquetas, espacios, etc.)
+	local function readSlots(t)
+		local s = tostring(t or ""):gsub("<.->", "")
+		local a, b = s:match("(%d+)%s*/%s*(%d+)")
+		if a then return a .. "/" .. b end
+		return nil
+	end
+
 	local function readConfig()
 		if type(readfile) ~= "function" then return end
 		local ok, data = pcall(function() return HttpService:JSONDecode(readfile(CONFIG_FILE)) end)
@@ -1139,9 +1147,29 @@ do
 		if cfg.Value and isTarget then applyCustom() else restoreLabel() end
 		local orig = st.game or lbl.Text
 		origLabel.Text = "Original: " .. orig .. (isTarget and "" or "  (usuario fuera de la lista)")
-		if pendingFill and orig:match("^%d+/%d+$") and not input:IsFocused() then
-			input.Text = cfg.Value or orig
+		-- Si cambia la otra persona sin que la ventana se haya cerrado, el campo se vuelve a rellenar (cualquier jugador)
+		local snap = AliasModule.getTradeSnapshot()
+		local who = snap and snap.realUser and snap.realUser:lower() or nil
+		if who then
+			if st.user and st.user ~= who then pendingFill = true; st.filled = nil end
+			st.user = who
+		end
+		-- RELLENADO del campo: con cualquier jugador. Para usuarios de la lista sigue igual (valor guardado o el original);
+		-- para el resto se escribe el contador original detectado. La APLICACION del contador no cambia (ver arriba).
+		local origNorm = readSlots(orig)
+		if pendingFill and origNorm and not input:IsFocused() then
+			local fillText = (isTarget and cfg.Value) or origNorm
+			input.Text = fillText
+			st.filled = fillText
 			pendingFill = false
+		elseif st.filled and origNorm and input.Text == st.filled and not input:IsFocused() then
+			-- mientras no toques el campo, sigue al contador real (llega con retraso o cambia durante el trade) y a la
+			-- deteccion del usuario de la lista; en cuanto lo editas ya no se sobrescribe
+			local want = (isTarget and cfg.Value) or origNorm
+			if want ~= st.filled then
+				input.Text = want
+				st.filled = want
+			end
 		end
 	end
 
@@ -1157,7 +1185,8 @@ do
 		local a, b = s:match("^(%d+)/(%d+)$")
 		if not a then
 			local only = s:match("^(%d+)$")
-			local origMax = st and st.game and st.game:match("^%d+/(%d+)$")
+			local origN = st and st.game and readSlots(st.game)
+			local origMax = origN and origN:match("/(%d+)$")
 			if only and origMax then a, b = only, origMax end
 		end
 		if not a then
@@ -1184,7 +1213,7 @@ do
 		cfg.Value = nil
 		saveConfig()
 		evaluate()
-		input.Text = (st and st.game and st.game:match("^%d+/%d+$")) or ""
+		input.Text = (st and st.game and readSlots(st.game)) or ""
 		setStatus("Original restaurado.")
 	end)
 
@@ -1429,6 +1458,8 @@ do
 		S.TroveMod = safeReq("Packages.Trove")
 		S.AOC = safeReq("Controllers.AnimalOverheadController")
 		S.FOC = safeReq("Controllers.FastOverheadController")
+		S.Gradients = safeReq("Packages.Gradients")
+		S.raritiesData = RaritiesData
 		S.ownGuis = setmetatable({}, {__mode = "k"})
 		S.sourceCache = {}
 		S.traitIcons = setmetatable({}, {__mode = "k"})
@@ -2947,6 +2978,8 @@ do
 		local infos = popup:FindFirstChild("Infos")
 		local exists = infos and infos:FindFirstChild("Exists")
 		local label = exists and exists:FindFirstChild("Label")
+		if next(S.hoverLabels) ~= nil or S.editingPopup then return end
+		if exists and exists:IsA("GuiObject") and not exists.Visible then return end
 		if label and label:IsA("TextLabel") then
 			local count = T.countFromExists(label.Text)
 			if count and count ~= S.cachedCount then
@@ -3287,11 +3320,43 @@ do
 		st.badges = holder
 	end
 
+	local TRADE_LIFT = {
+		["Tacorita Bicicleta"] = 0.5, ["W or L"] = 0.5, ["25"] = 0.5, ["Cocoa Assassino"] = 0.5,
+		["Los Jolly Combinasionas"] = 0.5, ["Bunny Bunny Bunny Sahur"] = 0.5, ["S'more Serat"] = 0.5,
+		["Boppin Bunny"] = 0.65, ["Queen Bee"] = 0.4,
+	}
+
+	-- Misma camara que el juego (fov 50, zoom propio de cada brainrot, holgura 0.7) usando su caja y su zoom
+	function T.nativeFitCam(st, cam)
+		local SA, model = S.SA, st.clone
+		if not (SA and model and type(SA.GetBoundingBox) == "function" and type(SA.GetZoom) == "function") then return false end
+		local key = S.selectedKey
+		local ok, _, size = pcall(function() return SA:GetBoundingBox(key, model) end)
+		if not ok or typeof(size) ~= "Vector3" then return false end
+		local okZ, zoom = pcall(function() return SA:GetZoom(key, 0.75) end)
+		if not okZ or type(zoom) ~= "number" then return false end
+		local focus = model:GetPivot()
+		if TRADE_LIFT[key] then
+			focus = focus + Vector3.new(0, size.Y * TRADE_LIFT[key], 0)
+		elseif model.PrimaryPart then
+			focus = model.PrimaryPart.CFrame
+		end
+		if key == "Tosto Dino" then focus = focus * CFrame.new(0, 0, -1.75) end
+		local mx = math.max(size.X, size.Y, size.Z)
+		local dist = mx * 0.5 / math.tan(math.rad(25)) * zoom + mx * 0.7
+		local theta = math.rad(S.angle)
+		local ray = Vector3.new(-math.sin(theta), 0.12, math.cos(theta)).Unit
+		cam.FieldOfView = 50
+		cam.CFrame = CFrame.lookAt(focus.Position + ray * dist, focus.Position)
+		return true
+	end
+
 	function T.updateTradeCamera(st)
 		local vp, model = st.viewport, st.clone
 		if not (vp and vp.Parent and model and model.Parent) then return end
 		local cam = vp.CurrentCamera
 		if not cam then return end
+		if T.nativeFitCam(st, cam) then return end
 		local bc, sz
 		if st.baseBox then bc, sz = st.baseBox[1], st.baseBox[2] else bc, sz = model:GetBoundingBox() end
 		local fov = 50
@@ -3459,9 +3524,50 @@ do
 
 	function T.restorePopup()
 		for label, old in pairs(S.hoverLabels) do
-			if label.Parent then label.Text, label.TextColor3 = old[1], old[2] end
+			if label.Parent then
+				label.Text, label.TextColor3 = old[1], old[2]
+				if old[3] then
+					-- vuelve el gradiente original de la rareza del popup
+					for _, g in ipairs(label:GetChildren()) do
+						if g:IsA("UIGradient") then g:Destroy() end
+					end
+					for _, g in ipairs(old[3]) do g.Parent = label end
+				end
+			end
 		end
 		table.clear(S.hoverLabels)
+		if S.hoverVis then
+			for obj, vis in pairs(S.hoverVis) do
+				if obj.Parent then obj.Visible = vis end
+			end
+			table.clear(S.hoverVis)
+		end
+	end
+
+	-- Rareza con el mismo estilo que le da el juego: con GradientPreset va en blanco + Gradients.apply, si no, su color
+	function T.applyPopupRarity(label)
+		local rec = S.hoverLabels[label]
+		if not rec then
+			local saved = {}
+			for _, g in ipairs(label:GetChildren()) do
+				if g:IsA("UIGradient") then saved[#saved + 1] = g:Clone() end
+			end
+			rec = {label.Text, label.TextColor3, saved}
+			S.hoverLabels[label] = rec
+		end
+		if rec.rarity == RARITY_TEXT and label.Text == RARITY_TEXT then return end
+		rec.rarity = RARITY_TEXT
+		label.Text = RARITY_TEXT
+		for _, g in ipairs(label:GetChildren()) do
+			if g:IsA("UIGradient") then g:Destroy() end
+		end
+		local rar = S.raritiesData and S.raritiesData[RARITY_TEXT]
+		if rar and rar.GradientPreset and S.Gradients and type(S.Gradients.apply) == "function" then
+			label.TextColor3 = WHITE
+			pcall(function() S.Gradients.apply(label, rar.GradientPreset) end)
+		else
+			label.TextColor3 = RARITY_COLOR
+		end
 	end
 
 	function T.updateNativePopup()
@@ -3476,10 +3582,18 @@ do
 		local exists = infos and infos:FindFirstChild("Exists")
 		local existsLabel = exists and exists:FindFirstChild("Label")
 		if title and title:IsA("TextLabel") then T.applyPopupText(title, TO) end
-		if rarity and rarity:IsA("TextLabel") then T.applyPopupText(rarity, RARITY_TEXT, RARITY_COLOR) end
+		if rarity and rarity:IsA("TextLabel") then T.applyPopupRarity(rarity) end
 		if cps and cps:IsA("TextLabel") then T.applyPopupText(cps, INCOME) end
 		if existsLabel and existsLabel:IsA("TextLabel") then
-			T.applyPopupText(existsLabel, S.cachedCount and (S.cachedCount .. " Exist") or "Sin dato verificado")
+			S.hoverVis = S.hoverVis or {}
+			if exists:IsA("GuiObject") and S.hoverVis[exists] == nil then S.hoverVis[exists] = exists.Visible end
+			if S.cachedCount then
+				T.applyPopupText(existsLabel, S.cachedCount .. " Exist")
+				if exists:IsA("GuiObject") then exists.Visible = true end
+			elseif exists:IsA("GuiObject") then
+				-- brainrot sin contador de existencias: no aparece ningun texto de existencias (nunca el del Noobini)
+				exists.Visible = false
+			end
 		end
 		S.editingPopup = false
 	end
