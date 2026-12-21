@@ -8,6 +8,68 @@
 -- ============================================================================
 -- PARTE 1: SAB TRADE ALIAS INLINE V4 (10 REAL_TARGETS)
 -- ============================================================================
+-- Indices locales por clase. Se lee el arbol una vez y se mantienen las listas con sus eventos.
+-- Los nombres, textos, posiciones y demas propiedades se siguen leyendo en vivo.
+local function indexTree(root, classify)
+	local idx = {root = root}
+	local lists, slots, dirty = {}, {}, {}
+	local function add(obj)
+		local key = classify(obj)
+		if not key then return end
+		if not lists[key] then lists[key], slots[key] = {}, {} end
+		local list, pos = lists[key], slots[key]
+		if pos[obj] then return end
+		local i = #list + 1
+		list[i], pos[obj] = obj, i
+	end
+	local function remove(obj)
+		local key = classify(obj)
+		local pos = key and slots[key]
+		local i = pos and pos[obj]
+		if i then
+			local list = lists[key]
+			list[i], pos[obj], dirty[key] = false, nil, true
+			while list[#list] == false do list[#list] = nil end
+		end
+	end
+	local empty = {}
+	function idx:items(key)
+		local list = lists[key]
+		if not list then return empty end
+		if dirty[key] then
+			local pos, clean = slots[key], {}
+			for _, obj in ipairs(list) do
+				if obj then
+					local i = #clean + 1
+					clean[i], pos[obj] = obj, i
+				end
+			end
+			dirty[key], lists[key], list = nil, clean, clean
+		end
+		return list
+	end
+	-- Una sola conexion por evento, incluso si la pantalla tiene su propio manejador.
+	local added = root.DescendantAdded:Connect(function(obj)
+		if not idx.root then return end
+		add(obj)
+		if idx.onAdd then idx.onAdd(obj) end
+	end)
+	local removed = root.DescendantRemoving:Connect(function(obj)
+		if not idx.root then return end
+		remove(obj)
+		if idx.onRemove then idx.onRemove(obj) end
+	end)
+	function idx:close()
+		added:Disconnect()
+		removed:Disconnect()
+		table.clear(lists)
+		table.clear(slots)
+		self.root, self.onAdd, self.onRemove = nil, nil, nil
+	end
+	for _, obj in ipairs(root:GetDescendants()) do add(obj) end
+	return idx
+end
+
 local AliasModule = {}
 do
 	local Players = game:GetService("Players")
@@ -253,6 +315,11 @@ do
 	end
 
 	local function isAnyRealPlayerIdMismatch()
+		local hasId = false
+		for _, target in ipairs(REAL_TARGETS) do
+			if target.id ~= nil then hasId = true; break end
+		end
+		if not hasId then return false end
 		for _, plr in ipairs(Players:GetPlayers()) do
 			for _, target in ipairs(REAL_TARGETS) do
 				if isTargetAllowed(target) and plr.Name:lower() == target.username:lower() and target.id ~= nil and plr.UserId ~= target.id then
@@ -588,7 +655,9 @@ do
 	-- Las fotos del chat se alteran solo si pertenecen al UserId REAL
 	-- y el trade visible se verifico en la cabecera principal.
 	-- No modifica mensajes, autores, confirmaciones ni remotos.
+	local chatIndex
 	local function clearChatHooks()
+		if chatIndex then chatIndex:close(); chatIndex = nil end
 		for _, conn in ipairs(chatHooks) do
 			pcall(function() conn:Disconnect() end)
 		end
@@ -679,9 +748,12 @@ do
 			return
 		end
 
-		if watchedTradeRoot ~= root then
+		if watchedTradeRoot ~= root or not chatIndex or chatIndex.root ~= chat then
 			clearChatHooks()
 			watchedTradeRoot = root
+			chatIndex = indexTree(chat, function(obj)
+				if obj:IsA("ImageLabel") then return "images" end
+			end)
 			-- Interceptar mensajes nuevos en el instante exacto en que se crean (0ms)
 			table.insert(chatHooks, chat.DescendantAdded:Connect(function(desc)
 				if not alive or not aliasImage or not savedTrade then return end
@@ -694,7 +766,7 @@ do
 			end))
 		end
 
-		for _, obj in ipairs(chat:GetDescendants()) do
+		for _, obj in ipairs(chatIndex:items("images")) do
 			if obj:IsA("ImageLabel") and obj.Name == "Headshot"
 				and obj.Parent and obj.Parent.Name == "PlayerImage" then
 				applyChatAvatar(obj)
@@ -1763,18 +1835,39 @@ do
 		end
 	end
 
+	local function classifyPlot(obj)
+		local class = obj.ClassName
+		if class == "TextLabel" or class == "ProximityPrompt" then return class end
+		if obj:IsA("Model") then return "Model" end
+	end
+	local function classifyWorldGui(obj)
+		if obj:IsA("BillboardGui") or obj:IsA("SurfaceGui") then return "gui" end
+	end
+	local function classifyModel(obj)
+		if obj:IsA("BasePart") then return "parts" end
+		return classifyWorldGui(obj)
+	end
+	function U.indexed(slot, root, classify)
+		local idx = S[slot]
+		if idx and idx.root ~= root then idx:close(); idx = nil end
+		if not idx and root then idx = indexTree(root, classify) end
+		S[slot] = idx
+		return idx
+	end
+
 	local M = {}
-	function M.setCloneTransparency(model, modifier)
-		if not model then return end
+	function M.setCloneTransparency(st, modifier)
 		local val = modifier or 0
-		for _, d in ipairs(model:GetDescendants()) do
-			if d:IsA("BasePart") and d.LocalTransparencyModifier ~= val then
+		if not st.cloneIndex then st.cloneIndex = indexTree(st.clone, classifyModel) end
+		for _, d in ipairs(st.cloneIndex:items("parts")) do
+			if d.LocalTransparencyModifier ~= val then
 				d.LocalTransparencyModifier = val
 			end
 		end
 	end
 
-	function M.isTargetBeingGrabbed(target)
+	function M.isTargetBeingGrabbed(st)
+		local target = st.target
 		if not target or not target.Parent then return false end
 		if S.held and S.held.target and S.held.target.Parent then
 			local tPos = U.pose(target)
@@ -1786,8 +1879,8 @@ do
 				end
 			end
 		end
-		for _, d in ipairs(target:GetDescendants()) do
-			if d:IsA("BasePart") and d.Transparency >= 0.25 and d.Transparency < 0.98 then
+		for _, d in ipairs(st.targetIndex:items("parts")) do
+			if d.Transparency >= 0.25 and d.Transparency < 0.98 then
 				return true
 			end
 		end
@@ -1978,7 +2071,8 @@ do
 		end
 		local p = U.pose(target)
 		if p then c:PivotTo(p) end
-		for _, d in ipairs(target:GetDescendants()) do hidePart(st, d) end
+		st.targetIndex = indexTree(target, classifyModel)
+		for _, d in ipairs(st.targetIndex:items("parts")) do hidePart(st, d) end
 		c:SetAttribute("BVTime", os.clock())
 		c.Parent = folder
 		st.traitCleanup = M.applyTraits(c, false)
@@ -1992,6 +2086,8 @@ do
 	function M.restoreWorldVisual(st)
 		if not st then return end
 		if st.newPart then st.newPart:Disconnect() end
+		if st.targetIndex then st.targetIndex:close() end
+		if st.cloneIndex then st.cloneIndex:close() end
 		if st.detachedConnection then st.detachedConnection:Disconnect() end
 		if st.ovh and S.destroyOwnOverhead then S.destroyOwnOverhead(st) end
 		if st.traitCleanup then runCleanup(st.traitCleanup); st.traitCleanup = nil end
@@ -2002,6 +2098,24 @@ do
 	end
 
 	local B = {}
+	function B.plotItems(plots, class)
+		return U.indexed("plotIndex", plots, classifyPlot):items(class)
+	end
+
+	-- Se conserva el orden de GetDescendants al decidir entre varias altas simultaneas.
+	function B.modelsIn(plot, known)
+		local plots = workspace:FindFirstChild("Plots")
+		if not plots or not plot:IsDescendantOf(plots) then return plot:GetDescendants() end
+		local matches = {}
+		for _, model in ipairs(B.plotItems(plots, "Model")) do
+			if model.Name == FROM and model:IsDescendantOf(plot)
+				and (not known or (not known[model] and not S.bases[model])) then
+				matches[#matches + 1] = model
+				if known and #matches > 1 then return plot:GetDescendants() end
+			end
+		end
+		return matches
+	end
 	function B.plotOfModel(model)
 		local plots = workspace:FindFirstChild("Plots")
 		local node = model
@@ -2015,7 +2129,7 @@ do
 	function B.snapshotNoobinis(plot)
 		local known = {}
 		if plot then
-			for _, obj in ipairs(plot:GetDescendants()) do
+			for _, obj in ipairs(B.modelsIn(plot)) do
 				if obj:IsA("Model") and obj.Name == FROM then
 					known[obj] = true
 				end
@@ -2028,13 +2142,15 @@ do
 		local plots = workspace:FindFirstChild("Plots")
 		if not plots or (onlyPlot and onlyPlot.Parent ~= plots) then return nil end
 		local hrp = LP.Character and LP.Character:FindFirstChild("HumanoidRootPart")
+		local labels
 		for _, plot in ipairs(onlyPlot and {onlyPlot} or plots:GetChildren()) do
 			if plot:GetAttribute("Owner") == LP.Name or plot:GetAttribute("UserId") == LP.UserId
 				or plot:GetAttribute("OwnerId") == LP.UserId then
 				return plot
 			end
-			for _, d in ipairs(plot:GetDescendants()) do
-				if d:IsA("TextLabel") then
+			labels = labels or B.plotItems(plots, "TextLabel")
+			for _, d in ipairs(labels) do
+				if d:IsDescendantOf(plot) then
 					if not strict and U.contains(d.Text, LP.Name) then return plot end
 					if strict then
 						local text = tostring(d.Text):gsub("<.->", "")
@@ -2066,12 +2182,22 @@ do
 		if not plots then return nil end
 		local hrp = LP.Character and LP.Character:FindFirstChild("HumanoidRootPart")
 		local best, dist = nil, math.huge
-		for _, m in ipairs(plots:GetDescendants()) do
-			if m:IsA("Model") and m.Name == FROM then
+		local tied = false
+		for _, m in ipairs(B.plotItems(plots, "Model")) do
+			if m.Name == FROM then
 				local p = U.pose(m)
 				if p then
 					local d = hrp and (hrp.Position - p.Position).Magnitude or 0
-					if d < dist then best, dist = m, d end
+					if d < dist then best, dist, tied = m, d, false
+					elseif d == dist then tied = true end
+				end
+			end
+		end
+		if tied then
+			for _, m in ipairs(plots:GetDescendants()) do
+				if m:IsA("Model") and m.Name == FROM then
+					local p = U.pose(m)
+					if p and (hrp and (hrp.Position - p.Position).Magnitude or 0) == dist then return m end
 				end
 			end
 		end
@@ -2219,7 +2345,9 @@ do
 
 	function O.enforceDuplicateNameLabel(lbl, gui)
 		local rec = S.hiddenDuplicateLabels[lbl]
-		if not rec or rec.locking or not lbl.Parent or not O.assignedOverhead(lbl) then return end
+		if not rec or rec.locking or not lbl.Parent then return end
+		if lbl.Text == "" and lbl.TextTransparency == 1 and not lbl.Visible then return end
+		if not O.assignedOverhead(lbl) then return end
 		rec.locking = true
 		if lbl.Text ~= "" then lbl.Text = "" end
 		if lbl.TextTransparency ~= 1 then lbl.TextTransparency = 1 end
@@ -2245,16 +2373,18 @@ do
 
 	function O.enforceWorldLabel(label)
 		local rec = S.worldLabels[label]
-		if not rec or rec.setting or not O.assignedOverhead(label) then return end
+		if not rec or rec.setting then return end
+		local expectedColor = typeof(rec.gold) == "Color3" and rec.gold or GOLD
+		if label.Text == rec.desired and (not rec.gold or label.TextColor3 == expectedColor) then return end
+		if not O.assignedOverhead(label) then return end
 		if label.Text ~= rec.desired then
 			rec.setting = true
 			label.Text = rec.desired
 			rec.setting = false
 		end
-		local goldColor = typeof(rec.gold) == "Color3" and rec.gold or GOLD
-		if rec.gold and label.TextColor3 ~= goldColor then
+		if rec.gold and label.TextColor3 ~= expectedColor then
 			rec.setting = true
-			label.TextColor3 = goldColor
+			label.TextColor3 = expectedColor
 			rec.setting = false
 		end
 	end
@@ -2696,7 +2826,7 @@ do
 	function O.collectDebrisOverheads(debris)
 		local overheads = {}
 		if debris then
-			for _, child in ipairs(debris:GetDescendants()) do
+			for _, child in ipairs(U.indexed("debrisIndex", debris, classifyWorldGui):items("gui")) do
 				if (child:IsA("BillboardGui") or child:IsA("SurfaceGui")) and child.Name == "AnimalOverhead" then
 					overheads[#overheads + 1] = child
 				end
@@ -2726,7 +2856,9 @@ do
 				end
 			end
 		end
-		for _, desc in ipairs(target:GetDescendants()) do
+		local st = S.bases[target]
+		local guis = st and st.targetIndex and st.targetIndex:items("gui") or target:GetDescendants()
+		for _, desc in ipairs(guis) do
 			if (desc:IsA("BillboardGui") or desc:IsA("SurfaceGui")) and desc.Name == "AnimalOverhead" then
 				O.changeBillboard(desc)
 			end
@@ -2859,7 +2991,7 @@ do
 		if not next(S.bases) then return end
 		local plots = workspace:FindFirstChild("Plots")
 		if not plots then return end
-		for _, prompt in ipairs(plots:GetDescendants()) do
+		for _, prompt in ipairs(B.plotItems(plots, "ProximityPrompt")) do
 			if prompt:IsA("ProximityPrompt") then
 				if P.isSelectedSellPrompt(prompt) then
 					P.observePrompt(prompt, S.sellPrompts, "ActionText", SELL_VISUAL)
@@ -2949,6 +3081,14 @@ do
 	end
 
 	local T = {}
+	local function classifyText(obj)
+		if obj:IsA("TextLabel") then return "labels" end
+	end
+	local function classifyTrade(obj)
+		if obj:IsA("TextLabel") then return "labels" end
+		if obj:IsA("ViewportFrame") then return "viewports" end
+		if obj:IsA("GuiObject") then return "gui" end
+	end
 	function T.indexPopup()
 		local index = PG:FindFirstChild("Index")
 		return index and index:FindFirstChild("Popup", true)
@@ -3094,8 +3234,8 @@ do
 		if not state.texts[label] then state.texts[label] = {label.Text, label.TextColor3} end
 		local isWhiteStatOrTitle = (value == TO) or (value == INCOME)
 		local finalColor = color or (isWhiteStatOrTitle and WHITE or nil)
-		label.Text = value
-		if finalColor then label.TextColor3 = finalColor end
+		if label.Text ~= value then label.Text = value end
+		if finalColor and label.TextColor3 ~= finalColor then label.TextColor3 = finalColor end
 		if isWhiteStatOrTitle then
 			T.registerPersistentTradeLabel(label, value, finalColor, true)
 		end
@@ -3186,13 +3326,17 @@ do
 		local maxX, maxY = math.max(spos.X + ssiz.X, vpos.X + vsiz.X) + 16, math.max(spos.Y + ssiz.Y, vpos.Y + vsiz.Y) + 16
 		if (maxX - minX) < 10 or (maxY - minY) < 10 then return end
 		local parentGui = state.selection:FindFirstAncestorOfClass("ScreenGui") or PG
-		for _, label in ipairs(parentGui:GetDescendants()) do
-			if label:IsA("TextLabel") and not label:IsDescendantOf(state.selection) and not T.isProtectedTradeTitle(label) then
-				local app = U.safe(function() return label.ContentText end, "")
-				if not T.isProtectedTradeStat(label.Text) and not T.isProtectedTradeStat(app)
-					and (T.isMiniName(label.Text) or T.isMiniName(app) or T.isNoobiniStatOrName(label.Text) or T.isNoobiniStatOrName(app)) then
-					local center = label.AbsolutePosition + label.AbsoluteSize / 2
-					if center.X >= minX and center.X <= maxX and center.Y >= minY and center.Y <= maxY then
+		local idx = S.tradeRoots[parentGui]
+		local labels = idx and idx:items("labels") or parentGui:GetDescendants()
+		for _, label in ipairs(labels) do
+			if label:IsA("TextLabel") and not label:IsDescendantOf(state.selection) then
+				-- Primero la posicion: solo se procesan textos que pueden tapar esta carta.
+				local center = label.AbsolutePosition + label.AbsoluteSize / 2
+				if center.X >= minX and center.X <= maxX and center.Y >= minY and center.Y <= maxY
+					and not T.isProtectedTradeTitle(label) then
+					local app = U.safe(function() return label.ContentText end, "")
+					if not T.isProtectedTradeStat(label.Text) and not T.isProtectedTradeStat(app)
+						and (T.isMiniName(label.Text) or T.isMiniName(app) or T.isNoobiniStatOrName(label.Text) or T.isNoobiniStatOrName(app)) then
 						T.markMiniCaptionInvisible(state, label, true, app)
 					end
 				end
@@ -3208,7 +3352,7 @@ do
 		if vsiz.X < 20 or vsiz.Y < 20 then return end
 		local left, right = math.min(spos.X, vpos.X) + 2, math.max(spos.X + ssiz.X, vpos.X + vsiz.X) - 2
 		local upper, lowerEdge = math.min(spos.Y, vpos.Y) + 14, vpos.Y + vsiz.Y * 0.58
-		for _, label in ipairs(state.selection:GetDescendants()) do
+		for _, label in ipairs(state.labelIndex:items("labels")) do
 			if label:IsA("TextLabel") and label.Parent and label ~= state.title and not T.isProtectedTradeTitle(label)
 				and label.Visible and label.TextTransparency < 0.99 and label.Text:match("%S") then
 				local app = U.safe(function() return label.ContentText end, "")
@@ -3239,7 +3383,8 @@ do
 	end
 
 	function T.recolorTradeLabels(state)
-		for _, d in ipairs(state.selection:GetDescendants()) do
+		if not state.labelIndex then state.labelIndex = indexTree(state.selection, classifyText) end
+		for _, d in ipairs(state.labelIndex:items("labels")) do
 			if d:IsA("TextLabel") then
 				local value = U.lower(d.Text)
 				local app = U.safe(function() return d.ContentText end, "")
@@ -3384,7 +3529,8 @@ do
 			end
 		end
 		local bestLabel, bestVp, bestWm
-		for _, d in ipairs(selection:GetDescendants()) do
+		local descendants = selection:GetDescendants()
+		for _, d in ipairs(descendants) do
 			if d:IsA("ViewportFrame") then
 				local world = d:FindFirstChildWhichIsA("WorldModel")
 				if world and world:FindFirstChild(FROM) then
@@ -3394,7 +3540,7 @@ do
 			end
 		end
 		if bestVp then
-			for _, d in ipairs(selection:GetDescendants()) do
+			for _, d in ipairs(descendants) do
 				if d:IsA("TextLabel") and (U.same(d.Text, FROM) or U.same(d.Text, TO) or U.contains(d.Text, "Elefante de fresa")) then
 					bestLabel = d
 					break
@@ -3645,10 +3791,21 @@ do
 		end
 	end
 
+	local function dropPopupLabel(obj)
+		local hook = S.popupHooks[obj]
+		if hook then hook:Disconnect(); S.popupHooks[obj] = nil end
+	end
+
 	function T.watchNativePopup()
 		local p = T.indexPopup()
-		if not p then return end
-		for _, d in ipairs(p:GetDescendants()) do
+		if S.popupIndex and S.popupIndex.root ~= p then
+			for _, hook in pairs(S.popupHooks) do hook:Disconnect() end
+			table.clear(S.popupHooks)
+		end
+		local idx = U.indexed("popupIndex", p, classifyText)
+		if not idx then return end
+		idx.onRemove = dropPopupLabel
+		for _, d in ipairs(idx:items("labels")) do
 			if d:IsA("TextLabel") and not S.popupHooks[d] then
 				S.popupHooks[d] = d:GetPropertyChangedSignal("Text"):Connect(function()
 					if not S.alive then return end
@@ -3667,6 +3824,7 @@ do
 
 	function T.restoreCard(st, stale)
 		if not st then return end
+		if st.labelIndex then st.labelIndex:close(); st.labelIndex = nil end
 		if st.enter then st.enter:Disconnect() end
 		if st.leave then st.leave:Disconnect() end
 		if st.modelAdded then st.modelAdded:Disconnect() end
@@ -3781,6 +3939,16 @@ do
 		end)
 	end
 
+	-- applyCard necesita un WorldModel con el modelo original. Las cartas activas se
+	-- revisan siempre, aunque ya no quede ningun original pendiente en esa pantalla.
+	local function hasOriginalCard(idx)
+		for _, vp in ipairs(idx:items("viewports")) do
+			local wm = vp:FindFirstChildWhichIsA("WorldModel")
+			if wm and wm:FindFirstChild(FROM) then return true end
+		end
+		return false
+	end
+
 	function T.refreshCards()
 		for selection, st in pairs(S.tradeCards) do
 			local currentSide = T.tradeCardSide(selection)
@@ -3803,23 +3971,31 @@ do
 			end
 		end
 		local discovered = {}
+		local function consider(d)
+			local candidate
+			if d:IsA("GuiObject") and d.Name:match("^Selection_Brainrot") and T.tradeCardSide(d) then
+				candidate = d
+			elseif d:IsA("TextLabel") and (U.same(d.Text, FROM) or U.same(d.Text, TO) or U.contains(d.Text, "Elefante de fresa")) then
+				candidate = T.cardFromLabel(d)
+			elseif d:IsA("ViewportFrame") then
+				candidate = T.cardFromViewport(d)
+			end
+			if candidate and not discovered[candidate] then
+				local cSide = T.tradeCardSide(candidate)
+				if cSide and T.isSideAllowedForElephant(cSide, candidate) then
+					discovered[candidate] = true
+				end
+			end
+		end
 		for _, screen in ipairs(PG:GetChildren()) do
 			if T.isTradeScreen(screen) then
-				for _, d in ipairs(screen:GetDescendants()) do
-					local candidate = nil
-					if d:IsA("GuiObject") and d.Name:match("^Selection_Brainrot") and T.tradeCardSide(d) then
-						candidate = d
-					elseif d:IsA("TextLabel") and (U.same(d.Text, FROM) or U.same(d.Text, TO) or U.contains(d.Text, "Elefante de fresa")) then
-						candidate = T.cardFromLabel(d)
-					elseif d:IsA("ViewportFrame") then
-						candidate = T.cardFromViewport(d)
-					end
-					if candidate then
-						local cSide = T.tradeCardSide(candidate)
-						if cSide and T.isSideAllowedForElephant(cSide, candidate) then
-							discovered[candidate] = true
-						end
-					end
+				local idx = S.tradeRoots[screen]
+				if not idx then
+					for _, d in ipairs(screen:GetDescendants()) do consider(d) end
+				elseif hasOriginalCard(idx) then
+					for _, d in ipairs(idx:items("gui")) do consider(d) end
+					for _, d in ipairs(idx:items("labels")) do consider(d) end
+					for _, d in ipairs(idx:items("viewports")) do consider(d) end
 				end
 			end
 		end
@@ -3905,13 +4081,23 @@ do
 		end)
 	end
 
+	function T.dropTradeScreen(screen)
+		local idx = S.tradeRoots[screen]
+		if not idx then return end
+		S.tradeRoots[screen] = nil
+		for _, obj in ipairs(idx:items("labels")) do
+			local c = S.tradeWatches[obj]
+			if c then c:Disconnect(); S.tradeWatches[obj] = nil end
+		end
+		idx:close()
+	end
+
 	function T.watchTradeScreen(screen)
 		if S.tradeRoots[screen] or not T.isTradeScreen(screen) then return end
-		S.tradeRoots[screen] = true
-		for _, obj in ipairs(screen:GetDescendants()) do
-			if obj:IsA("TextLabel") then T.watchTitle(obj) end
-		end
-		U.track(screen.DescendantAdded:Connect(function(obj)
+		local idx = indexTree(screen, classifyTrade)
+		S.tradeRoots[screen] = idx
+		for _, obj in ipairs(idx:items("labels")) do T.watchTitle(obj) end
+		idx.onAdd = function(obj)
 			if not S.alive then return end
 			if obj:IsA("TextLabel") then T.watchTitle(obj) end
 			if obj:IsA("Model") and obj.Name == FROM and obj.Parent and obj.Parent:IsA("WorldModel") then
@@ -3928,14 +4114,16 @@ do
 				or (obj:IsA("GuiObject") and obj.Name:match("^Selection_Brainrot")) then
 				T.sweepSoon()
 			end
-		end))
-		U.track(screen.DescendantRemoving:Connect(function(obj)
+		end
+		idx.onRemove = function(obj)
 			if not S.alive then return end
+			local c = S.tradeWatches[obj]
+			if c then c:Disconnect(); S.tradeWatches[obj] = nil end
 			if obj:IsA("GuiObject") or obj:IsA("WorldModel") then
 				if S.wasTargetTradeOpen then T.armPostTradeBaseCapture("cierre de ventana de trade") end
 				T.sweepSoon()
 			end
-		end))
+		end
 		T.sweepNow()
 	end
 
@@ -4102,10 +4290,11 @@ do
 		if not next(S.bases) then return end
 		local debris = workspace:FindFirstChild("Debris")
 		if not debris then return end
-		for _, plate in ipairs(debris:GetChildren()) do
-			if plate:IsA("BasePart") then
-				local gui = plate:FindFirstChild("CashPad")
-				if gui then C.watchCashPad(gui) end
+		for _, gui in ipairs(U.indexed("debrisIndex", debris, classifyWorldGui):items("gui")) do
+			local plate = gui.Parent
+			if gui.Name == "CashPad" and plate and plate.Parent == debris and plate:IsA("BasePart")
+				and plate:FindFirstChild("CashPad") == gui then
+				C.watchCashPad(gui)
 			end
 		end
 	end
@@ -4156,20 +4345,24 @@ do
 		return nil
 	end
 
-	function B.prehideNewModel(model)
-		if not B.relocationRequestFor(model) then return false end
+	local function prehidePart(rec, part)
+		if part:IsA("BasePart") and rec.originalTransparency[part] == nil then
+			rec.originalTransparency[part] = part.LocalTransparencyModifier
+			part.LocalTransparencyModifier = 1
+		end
+	end
+
+	function B.prehideNewModel(model, added)
+		if not B.relocationRequestFor(model) then return nil end
 		local rec = S.prehiddenRelocations[model]
 		if not rec then
 			rec = {originalTransparency = {}}
 			S.prehiddenRelocations[model] = rec
+			for _, part in ipairs(model:GetDescendants()) do prehidePart(rec, part) end
+		elseif added then
+			prehidePart(rec, added)
 		end
-		for _, part in ipairs(model:GetDescendants()) do
-			if part:IsA("BasePart") and rec.originalTransparency[part] == nil then
-				rec.originalTransparency[part] = part.LocalTransparencyModifier
-				part.LocalTransparencyModifier = 1
-			end
-		end
-		return true
+		return rec
 	end
 
 	function B.activateCandidateModel(candidate, plot, reqIndex)
@@ -4218,7 +4411,7 @@ do
 					if B.plotOfModel(model) == req.plot then B.clearPrehidden(model, true) end
 				end
 			else
-				for _, obj in ipairs(req.plot:GetDescendants()) do
+				for _, obj in ipairs(B.modelsIn(req.plot, req.known)) do
 					if obj:IsA("Model") and obj.Name == FROM and not req.known[obj] and not S.bases[obj] then
 						if B.activateCandidateModel(obj, req.plot, i) then break end
 					end
@@ -4250,7 +4443,7 @@ do
 			or B.ownPlotCandidate(true) or B.ownPlotCandidate(false)
 		S.pendingRelocations.autoPlot = plot
 		if plot then
-			for _, obj in ipairs(plot:GetDescendants()) do
+			for _, obj in ipairs(B.modelsIn(plot, S.bases)) do
 				if obj:IsA("Model") and obj.Name == FROM and not S.bases[obj] then
 					S.pendingRelocations.autoApply(obj, plot)
 				end
@@ -4337,6 +4530,7 @@ do
 		rowEntry = setmetatable({}, {__mode = "k"}), removed = {}}
 	S.histRealName = setmetatable({}, {__mode = "k"})
 	Hist.watched = setmetatable({}, {__mode = "k"})
+	Hist.fieldHooks = {}
 	local MONTHS = {Jan = 1, Feb = 2, Mar = 3, Apr = 4, May = 5, Jun = 6, Jul = 7, Aug = 8, Sep = 9, Oct = 10, Nov = 11, Dec = 12}
 
 	-- Orden cronologico estricto: mas reciente primero (desempate por orden de creacion)
@@ -4500,6 +4694,7 @@ do
 		}
 		Hist.seq += 1
 		e.seq = Hist.seq
+		Hist.assignCache = nil
 		table.insert(Hist.entries, 1, e)
 		Hist.sortEntries()
 		while #Hist.entries > HISTORY_MAX do table.remove(Hist.entries) end
@@ -4549,8 +4744,7 @@ do
 		if Hist.watched[l] then return end
 		local sg = l:FindFirstAncestorWhichIsA("ScreenGui")
 		if sg and sg.Name:lower():find("notif", 1, true) then
-			Hist.watched[l] = true
-			l:GetPropertyChangedSignal("Text"):Connect(function()
+			Hist.watched[l] = l:GetPropertyChangedSignal("Text"):Connect(function()
 				if S.alive then Hist.checkToast(l) end
 			end)
 		end
@@ -4601,6 +4795,10 @@ do
 		if not rec then
 			rec = {prop = prop, orig = obj[prop], value = value, setting = false, realName = realName}
 			Hist.rows[obj] = rec
+			rec.destroyed = obj.Destroying:Connect(function()
+				if Hist.rows[obj] == rec then Hist.rows[obj] = nil end
+				S.histRealName[obj] = nil
+			end)
 			if prop == "Text" then
 				if realName then S.histRealName[obj] = realName end
 				rec.conn = obj:GetPropertyChangedSignal("Text"):Connect(function()
@@ -4612,6 +4810,7 @@ do
 						rec.setting = false
 					else
 						if rec.conn then rec.conn:Disconnect() end
+						if rec.destroyed then rec.destroyed:Disconnect() end
 						Hist.rows[obj] = nil
 					end
 				end)
@@ -4634,6 +4833,7 @@ do
 
 	function Hist.restoreRows()
 		for obj, rec in pairs(Hist.rows) do
+			if rec.destroyed then rec.destroyed:Disconnect() end
 			if rec.conn then pcall(function() rec.conn:Disconnect() end) end
 			if obj.Parent then pcall(function() obj[rec.prop] = rec.orig end) end
 			Hist.rows[obj] = nil
@@ -4677,10 +4877,73 @@ do
 		return nil
 	end
 
-	-- Asigna, para TODA la lista, un registro distinto a cada fila de cada persona. Las filas se ordenan de la mas
-	-- nueva a la mas vieja (LayoutOrder) y cada registro se usa una sola vez. Devuelve fila -> registro | false.
-	function Hist.assignList(sf)
-		local groups = {}
+	-- Las entradas se mantienen en el mismo orden que en el archivo y se agrupan una vez por lista.
+	local function groupEntries()
+		local byUser = {}
+		for _, e in ipairs(Hist.entries) do
+			if e.realUser then
+				local key = e.realUser:lower()
+				local list = byUser[key]
+				if not list then list = {}; byUser[key] = list end
+				list[#list + 1] = e
+			end
+		end
+		return byUser
+	end
+
+	local function addClosedRow(cache, row, key, right)
+		local txt = right and right.Text or ""
+		local info = Hist.rowInfo[row]
+		if not info or info.txt ~= txt then
+			info = {txt = txt, t = parseTradeTime(txt)}
+			Hist.rowInfo[row] = info
+		end
+		local g = cache.groups[key]
+		if not g then
+			g = {rows = {}, ents = cache.byUser[key] or {}, allUntimed = true}
+			cache.groups[key] = g
+		end
+		local r = {row = row, t = info.t, order = row.LayoutOrder}
+		g.rows[#g.rows + 1] = r
+		return g, r
+	end
+
+	-- Mismo criterio para la primera asignacion y la comprobacion final.
+	local function matchEntry(ents, used, i, r, allUntimed)
+		local pick
+		if r.t then
+			-- mismo minuto: el registro mas nuevo para la fila mas nueva
+			for _, e in ipairs(ents) do
+				if not used[e] and e.time >= r.t - 30 and e.time <= r.t + 75 then pick = e; break end
+			end
+			-- trades largos (hora de inicio): el registro mas cercano posterior
+			if not pick then
+				for k = #ents, 1, -1 do
+					local e = ents[k]
+					if not used[e] and e.time > r.t + 75 and e.time <= r.t + 240 then pick = e; break end
+				end
+			end
+		elseif allUntimed then
+			pick = ents[i]
+		end
+		if pick then used[pick] = true end
+		return pick or false
+	end
+
+	local function matchGroup(g, result)
+		local rows = g.rows
+		table.sort(rows, function(a, b) return a.order < b.order end)
+		g.used, g.allUntimed = {}, true
+		for _, r in ipairs(rows) do
+			if r.t then g.allUntimed = false; break end
+		end
+		for i, r in ipairs(rows) do
+			result[r.row] = matchEntry(g.ents, g.used, i, r, g.allUntimed)
+		end
+	end
+
+	function Hist.assignList(sf, bindings)
+		local cache = {sf = sf, map = {}, groups = {}, byUser = groupEntries()}
 		for _, row in ipairs(sf:GetChildren()) do
 			if row:IsA("GuiObject") then
 				local btn = row:FindFirstChild("Btn")
@@ -4693,61 +4956,48 @@ do
 							real = lt:match("Trade with @([%w_]+)")
 						end
 						if real then
-							local txt = right and right.Text or ""
-							local info = Hist.rowInfo[row]
-							if not info or info.txt ~= txt then
-								info = {txt = txt, t = parseTradeTime(txt)}
-								Hist.rowInfo[row] = info
+							local _, r = addClosedRow(cache, row, real:lower(), right)
+							if bindings then
+								r.btn, r.left, r.name = btn, left, real
+								bindings[#bindings + 1] = r
 							end
-							local key = real:lower()
-							local g = groups[key]
-							if not g then g = {}; groups[key] = g end
-							g[#g + 1] = {row = row, t = info.t, order = row.LayoutOrder}
 						end
 					end
 				end
 			end
 		end
-		local result = {}
-		for key, rows in pairs(groups) do
-			table.sort(rows, function(a, b) return a.order < b.order end)
-			local ents = {}
-			for _, e in ipairs(Hist.entries) do
-				if e.realUser and e.realUser:lower() == key then ents[#ents + 1] = e end
-			end
-			local used = {}
-			local noTime = 0
-			for _, r in ipairs(rows) do
-				if not r.t then noTime += 1 end
-			end
-			for i, r in ipairs(rows) do
-				local pick
-				if r.t then
-					-- mismo minuto: el registro mas nuevo para la fila mas nueva
-					for _, e in ipairs(ents) do
-						if not used[e] and e.time >= r.t - 30 and e.time <= r.t + 75 then pick = e; break end
-					end
-					-- trades largos (hora de inicio): el registro mas cercano posterior
-					if not pick then
-						for k = #ents, 1, -1 do
-							local e = ents[k]
-							if not used[e] and e.time > r.t + 75 and e.time <= r.t + 240 then pick = e; break end
-						end
-					end
-				elseif noTime == #rows then
-					pick = ents[i]
-				end
-				if pick then used[pick] = true end
-				result[r.row] = pick or false
+		for _, g in pairs(cache.groups) do matchGroup(g, cache.map) end
+		cache.t = os.clock()
+		Hist.assignCache = cache
+		return cache.map
+	end
+
+	-- Cuando varias filas llegan juntas, solo hay que incorporar la nueva. La reconciliacion
+	-- original sigue validando el conjunto al terminar la tanda, sin aplazar la primera aplicacion.
+	local function provisionalEntry(sf, row, name, right)
+		if not sf then return nil end
+		local cache = Hist.assignCache
+		if not cache or cache.sf ~= sf or os.clock() - cache.t >= 0.05 then
+			local map = Hist.assignList(sf)
+			return map[row]
+		end
+		if cache.map[row] == nil then
+			local g, r = addClosedRow(cache, row, name:lower(), right)
+			local i = #g.rows
+			if i > 1 and g.rows[i - 1].order < r.order and not (g.allUntimed and r.t) then
+				cache.map[row] = matchEntry(g.ents, g.used, i, r, g.allUntimed)
+			else
+				matchGroup(g, cache.map)
 			end
 		end
-		return result
+		return cache.map[row]
 	end
 
 	-- Quita un cambio visual de una etiqueta/foto y devuelve el valor original del juego
 	function Hist.release(obj)
 		local rec = Hist.rows[obj]
 		if not rec then return end
+		if rec.destroyed then rec.destroyed:Disconnect() end
 		if rec.conn then pcall(function() rec.conn:Disconnect() end) end
 		if obj.Parent then pcall(function() obj[rec.prop] = rec.orig end) end
 		Hist.rows[obj] = nil
@@ -4763,7 +5013,10 @@ do
 
 	-- Aplica (o quita) el alias de UN registro sobre una fila cerrada
 	function Hist.applyClosed(btn, row, left, name, entry)
-		Hist.rowEntry[row] = {name = name:lower(), entry = entry or false}
+		local rec = Hist.rowEntry[row]
+		if not rec or rec.name ~= name:lower() or rec.entry ~= (entry or false) then
+			Hist.rowEntry[row] = {name = name:lower(), entry = entry or false}
+		end
 		local img = headshotOf(btn)
 		if entry and entry.alias then
 			Hist.override(left, "Text", "Trade with @" .. entry.alias, name)
@@ -4791,23 +5044,16 @@ do
 	-- Las filas pueden llegar en cualquier orden: tras cada llegada se recalcula con la lista completa (mismo frame,
 	-- antes de dibujar) y se corrige solo lo que cambie. Cada registro sigue perteneciendo a su propia fila.
 	function Hist.reconcile(sf)
-		local map = Hist.assignList(sf)
-		Hist.assignCache = {sf = sf, t = os.clock(), map = map}
-		for _, row in ipairs(sf:GetChildren()) do
-			if row:IsA("GuiObject") then
-				local btn = row:FindFirstChild("Btn")
-				if btn and not btn:FindFirstChild("You") and map[row] ~= nil then
-					local left = rowLabels(btn)
-					local name = left and realNameOfClosed(left)
-					if name then
-						local entry = map[row] or nil
-						local rec = Hist.rowEntry[row]
-						if not rec or rec.name ~= name:lower() or rec.entry ~= (entry or false) then
-							Hist.applyClosed(btn, row, left, name, entry)
-						end
-					end
-				end
+		-- La primera pasada ya encontro los botones y etiquetas de cada fila.
+		local bindings = {}
+		local map = Hist.assignList(sf, bindings)
+		for _, r in ipairs(bindings) do
+			local row, entry = r.row, map[r.row]
+			local rec = Hist.rowEntry[row]
+			if not rec or rec.name ~= r.name:lower() or rec.entry ~= entry then
+				Hist.applyClosed(r.btn, row, r.left, r.name, entry or nil)
 			end
+			r.btn, r.left, r.name = nil, nil, nil
 		end
 	end
 
@@ -4826,20 +5072,14 @@ do
 		local sf = row and row.Parent
 		if not (row and row:IsA("GuiObject")) then return end
 		if not you then
-			local left = rowLabels(btn)
+			local left, right = rowLabels(btn)
 			if not left then return end
 			local name = realNameOfClosed(left)
 			if not name then return end
 			local rec = Hist.rowEntry[row]
 			if not (rec and rec.name == name:lower()) then
-				-- primera vez que se ve esta fila: asignacion provisional (se revisa enseguida con la lista completa)
-				local cache = Hist.assignCache
-				local map = (cache and cache.sf == sf and os.clock() - cache.t < 0.05) and cache.map or nil
-				if not (map and map[row] ~= nil) and sf then
-					map = Hist.assignList(sf)
-					Hist.assignCache = {sf = sf, t = os.clock(), map = map}
-				end
-				Hist.applyClosed(btn, row, left, name, map and map[row] or nil)
+				local entry = provisionalEntry(sf, row, name, right)
+				Hist.applyClosed(btn, row, left, name, entry or nil)
 				Hist.queueReconcile(sf)
 			else
 				Hist.applyClosed(btn, row, left, name, rec.entry or nil)
@@ -4923,13 +5163,21 @@ do
 		for _, c in ipairs(Hist.conns) do pcall(function() c:Disconnect() end) end
 		Hist.conns = {}
 		Hist.hooked = nil
+		Hist.assignCache = nil
+		for obj, conn in pairs(Hist.fieldHooks) do
+			conn:Disconnect()
+			Hist.fieldHooks[obj] = nil
+		end
 	end
 
 	-- Engancha la lista del historial: el alias se aplica en el mismo instante en que aparece la fila/etiqueta/foto
 	-- (antes del siguiente render), sin esperar al barrido periodico.
 	function Hist.hook()
 		local sf = Hist.historyFrame()
-		if not sf then return end
+		if not sf then
+			if Hist.hooked then Hist.unhook() end
+			return
+		end
 		if Hist.hooked == sf and sf.Parent then return end
 		Hist.unhook()
 		Hist.hooked = sf
@@ -4943,6 +5191,7 @@ do
 			if btn then Hist.fixRow(btn) end
 		end))
 		table.insert(Hist.conns, sf.ChildRemoved:Connect(function(row)
+			Hist.assignCache = nil
 			local rec = Hist.rowEntry[row]
 			if rec and row:IsA("GuiObject") then
 				Hist.removed[#Hist.removed + 1] = {order = row.LayoutOrder, rec = rec, t = os.clock()}
@@ -4960,21 +5209,29 @@ do
 			end
 			if not prop then return end
 			bind(d)
-			d:GetPropertyChangedSignal(prop):Connect(function()
+			if Hist.fieldHooks[d] then return end
+			Hist.fieldHooks[d] = d:GetPropertyChangedSignal(prop):Connect(function()
+				local rec = Hist.rows[d]
+				if rec and (rec.setting or d[prop] == rec.value) then return end
 				if S.alive then bind(d) end
 			end)
 		end))
+		table.insert(Hist.conns, sf.DescendantRemoving:Connect(function(d)
+			local hook = Hist.fieldHooks[d]
+			if hook then hook:Disconnect(); Hist.fieldHooks[d] = nil end
+		end))
 		Hist.scan()
+		return true
 	end
 
 	-- Llamado cada ~0.16s desde el bucle principal (barato: solo lecturas)
 	function Hist.tick()
 		Hist.snapshot()
-		Hist.hook()
+		local scanned = Hist.hook()
 		local now = os.clock()
 		if now - Hist.lastScan >= 1 then
 			Hist.lastScan = now
-			Hist.scan()
+			if not scanned then Hist.scan() end
 		end
 	end
 	Hist.load()
@@ -4982,11 +5239,17 @@ do
 	local function cleanup()
 		if not S.alive then return end
 		S.alive = false
+		if S.popupIndex then S.popupIndex:close() end
+		if S.plotIndex then S.plotIndex:close() end
+		if S.debrisIndex then S.debrisIndex:close() end
 		pcall(Hist.unhook)
+		for _, conn in pairs(Hist.watched) do conn:Disconnect() end
+		table.clear(Hist.watched)
 		pcall(Hist.restoreRows)
 		pcall(S.saveSelection)
 		pcall(S.saveOffline)
 		for _, c in ipairs(S.connections) do c:Disconnect() end
+		for screen in pairs(S.tradeRoots) do T.dropTradeScreen(screen) end
 		for _, con in pairs(S.tradeWatches) do con:Disconnect() end
 		table.clear(S.tradeWatches)
 		for _, hook in pairs(S.popupHooks) do hook:Disconnect() end
@@ -5478,39 +5741,74 @@ do
 		local hInfo = makeLabel(hpanel, "", 32, 316, 10)
 		hInfo.TextColor3 = Color3.fromRGB(190, 245, 205)
 		local hList = newScroll(hpanel, 316)
+		local historyLabels = {}
+		local lastTail
+		local function newHistoryLabel(e, i)
+			local l = Instance.new("TextLabel")
+			l.LayoutOrder = i
+			l.AutomaticSize = Enum.AutomaticSize.Y
+			l.Size = UDim2.new(1, -8, 0, 50)
+			l.BackgroundColor3 = Color3.fromRGB(44, 52, 62)
+			l.BorderSizePixel = 0
+			l.Font = Enum.Font.Gotham
+			l.TextSize = 10
+			l.TextColor3 = Color3.new(1, 1, 1)
+			l.TextWrapped = true
+			l.TextXAlignment = Enum.TextXAlignment.Left
+			l.TextYAlignment = Enum.TextYAlignment.Center
+			l.Text = Hist.describe(e)
+			l.Parent = hList
+			Instance.new("UICorner", l).CornerRadius = UDim.new(0, 4)
+			local pad = Instance.new("UIPadding")
+			pad.PaddingLeft = UDim.new(0, 6)
+			pad.PaddingRight = UDim.new(0, 6)
+			pad.PaddingTop = UDim.new(0, 4)
+			pad.PaddingBottom = UDim.new(0, 4)
+			pad.Parent = l
+			return l
+		end
+
 		function Hist.refreshUi()
-			for _, c in ipairs(hList:GetChildren()) do
-				if c:IsA("TextLabel") then c:Destroy() end
+			-- Hist.load y Hist.onCompleted ya ordenaron la lista. Mantener el orden relativo
+			-- al insertar arriba evita cambiar el LayoutOrder de todas las entradas antiguas.
+			local count = #Hist.entries
+			local text = tostring(count) .. " intercambio(s) visual(es) guardado(s)"
+			if hInfo.Text ~= text then hInfo.Text = text end
+			-- Al alcanzar el limite, la fila que acaba de salir sirve para la nueva entrada.
+			local spare
+			if count == HISTORY_MAX and lastTail and lastTail ~= Hist.entries[count]
+				and not table.find(Hist.entries, lastTail) then
+				spare = historyLabels[lastTail]
 			end
-			Hist.sortEntries()
-			hInfo.Text = tostring(#Hist.entries) .. " intercambio(s) visual(es) guardado(s)"
+			local offset, keep = 0, {}
 			for i, e in ipairs(Hist.entries) do
-				local l = Instance.new("TextLabel")
-				l.LayoutOrder = i
-				l.AutomaticSize = Enum.AutomaticSize.Y
-				l.Size = UDim2.new(1, -8, 0, 50)
-				l.BackgroundColor3 = Color3.fromRGB(44, 52, 62)
-				l.BorderSizePixel = 0
-				l.Font = Enum.Font.Gotham
-				l.TextSize = 10
-				l.TextColor3 = Color3.new(1, 1, 1)
-				l.TextWrapped = true
-				l.TextXAlignment = Enum.TextXAlignment.Left
-				l.TextYAlignment = Enum.TextYAlignment.Center
-				l.Text = Hist.describe(e)
-				l.Parent = hList
-				Instance.new("UICorner", l).CornerRadius = UDim.new(0, 4)
-				local pad = Instance.new("UIPadding")
-				pad.PaddingLeft = UDim.new(0, 6)
-				pad.PaddingRight = UDim.new(0, 6)
-				pad.PaddingTop = UDim.new(0, 4)
-				pad.PaddingBottom = UDim.new(0, 4)
-				pad.Parent = l
+				local label = historyLabels[e]
+				if label and label.Parent == hList then offset = label.LayoutOrder - i; break end
 			end
+			for i, e in ipairs(Hist.entries) do
+				local l = historyLabels[e]
+				local order = i + offset
+				if not l and spare and spare.Parent == hList then
+					l, spare, historyLabels[lastTail] = spare, nil, nil
+					l.Text = Hist.describe(e)
+				end
+				if not l or l.Parent ~= hList then
+					l = newHistoryLabel(e, order)
+				elseif l.LayoutOrder ~= order then
+					l.LayoutOrder = order
+				end
+				keep[e] = l
+			end
+			for e, l in pairs(historyLabels) do
+				if not keep[e] then l:Destroy() end
+			end
+			historyLabels = keep
+			lastTail = Hist.entries[count]
 			hList.CanvasPosition = Vector2.new(0, 0)
 		end
 		makeConfigButton(hpanel, "BORRAR TODO", 12, 382, 110, function()
 			Hist.entries = {}
+			Hist.assignCache = nil
 			Hist.orderMap = {}
 			Hist.rowEntry = setmetatable({}, {__mode = "k"})
 			Hist.restoreRows()
@@ -5659,7 +5957,7 @@ do
 				else
 					local cf = U.pose(target)
 					if cf and st.clone:GetPivot() ~= cf then st.clone:PivotTo(cf) end
-					M.setCloneTransparency(st.clone, M.isTargetBeingGrabbed(target) and BASE_GRAB_TRANSPARENCY or 0)
+					M.setCloneTransparency(st, M.isTargetBeingGrabbed(st) and BASE_GRAB_TRANSPARENCY or 0)
 				end
 			end
 			if S.held and S.held.target and S.held.target.Parent and S.held.clone and S.held.clone.Parent then
@@ -5710,6 +6008,7 @@ do
 
 		local plotRoot = workspace:FindFirstChild("Plots")
 		if plotRoot then
+			U.indexed("plotIndex", plotRoot, classifyPlot)
 			U.track(plotRoot.DescendantAdded:Connect(function(obj)
 				if not S.alive then return end
 				local model = obj
@@ -5719,12 +6018,16 @@ do
 				end
 				if model and model ~= plotRoot and model:IsA("Model") and model.Name == FROM then
 					if S.bases[model] then return end
-					if (obj == model or obj == U.root(model)) and S.pendingRelocations.autoApply(model) then return end
+					if (obj == model or ((obj:IsA("BasePart") or obj.Name == "RootPart") and obj == U.root(model)))
+						and S.pendingRelocations.autoApply(model) then return end
 					if #S.pendingRelocations == 0 and (os.clock() < S.postTradeUntil or S.wasTargetTradeOpen) then
 						T.armPostTradeBaseCapture("entrada de Noobini tras trade")
 					end
-					if B.prehideNewModel(model) then
+					local rec = B.prehideNewModel(model, obj)
+					if rec and not rec.queued then
+						rec.queued = true
 						task.defer(function()
+							rec.queued = nil
 							if S.alive and model.Parent then B.tryRelocation() end
 						end)
 					end
@@ -5785,6 +6088,7 @@ do
 		U.track(PG.ChildAdded:Connect(function(ch)
 			if S.alive and T.isTradeScreen(ch) then T.watchTradeScreen(ch) end
 		end))
+		U.track(PG.ChildRemoved:Connect(T.dropTradeScreen))
 
 		U.track(CollectionService:GetInstanceAddedSignal("ClientRenderBrainrot"):Connect(function()
 			if S.alive then H.rescanHeld() end
